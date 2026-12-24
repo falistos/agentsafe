@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Read, Write};
 
@@ -11,7 +12,12 @@ use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 pub const MIN_LEN: usize = 6;
 
 pub struct Masker {
-    ac: Option<AhoCorasick>,
+    /// Finds the first `MIN_LEN` bytes of the patterns; `find` then compares the whole ones.
+    /// An automaton of the whole patterns has a state per byte of every variant of the vault, and
+    /// building it was nearly all of the time of a `scrub`, which agents run on each tool result.
+    prefixes: Option<AhoCorasick>,
+    /// The patterns that start with each prefix, longest first.
+    by_prefix: Vec<Vec<usize>>,
     patterns: Vec<Vec<u8>>,
     markers: Vec<String>,
     by_first_byte: Vec<Vec<usize>>,
@@ -36,39 +42,81 @@ impl Masker {
                 }
             }
         }
-        // The output is not masked again, so a marker that contains a pattern (a value equal to
-        // its entry's name, say) would print it; `***` is shorter than any pattern.
-        for marker in &mut markers {
-            if patterns.iter().any(|p| {
-                marker
-                    .as_bytes()
-                    .windows(p.len())
-                    .any(|w| w == p.as_slice())
-            }) {
-                *marker = "***".into();
-            }
-        }
         let mut by_first_byte = vec![Vec::new(); 256];
         for (i, p) in patterns.iter().enumerate() {
             by_first_byte[usize::from(p[0])].push(i);
         }
-        let ac = (!patterns.is_empty()).then(|| {
-            // Not the DFA that the default picks for few patterns: its build follows failure
-            // links per byte class and is quadratic on long periodic values.
+        let mut prefix_ids = HashMap::new();
+        let mut prefixes = Vec::new();
+        let mut by_prefix: Vec<Vec<usize>> = Vec::new();
+        for (i, p) in patterns.iter().enumerate() {
+            let prefix = &p[..MIN_LEN];
+            let id = *prefix_ids.entry(prefix).or_insert_with(|| {
+                prefixes.push(prefix);
+                by_prefix.push(Vec::new());
+                by_prefix.len() - 1
+            });
+            by_prefix[id].push(i);
+        }
+        for ids in &mut by_prefix {
+            ids.sort_by_key(|&i| Reverse(patterns[i].len()));
+        }
+        let prefixes = (!prefixes.is_empty()).then(|| {
+            // Standard: the only kind that reports overlapping matches, which `find` needs.
             AhoCorasick::builder()
-                .match_kind(MatchKind::LeftmostLongest)
+                .match_kind(MatchKind::Standard)
                 .kind(Some(AhoCorasickKind::ContiguousNFA))
-                .build(&patterns)
-                .expect("patterns are small enough for aho-corasick")
+                .build(&prefixes)
+                .expect("prefixes are small enough for aho-corasick")
         });
         let max_len = patterns.iter().map(Vec::len).max().unwrap_or(0);
-        Masker {
-            ac,
+        let mut masker = Masker {
+            prefixes,
+            by_prefix,
             patterns,
             markers,
             by_first_byte,
             max_len,
+        };
+        // The output is not masked again, so a marker that contains a pattern (a value equal to
+        // its entry's name, say) would print it; `***` is shorter than any pattern.
+        let mut prints_a_value = HashMap::new();
+        for marker in &masker.markers {
+            if !prints_a_value.contains_key(marker) {
+                let found = masker.find(marker.as_bytes()).next().is_some();
+                prints_a_value.insert(marker.clone(), found);
+            }
         }
+        for marker in &mut masker.markers {
+            if prints_a_value[marker] {
+                *marker = "***".into();
+            }
+        }
+        masker
+    }
+
+    /// The matches in `buf`, leftmost first, the longest pattern at each offset, none overlapping.
+    fn find<'b>(&'b self, buf: &'b [u8]) -> impl Iterator<Item = Match> + 'b {
+        let mut pos = 0;
+        self.prefixes
+            .iter()
+            // Prefixes all have the same length, so their matches come in the order of their start.
+            .flat_map(move |ac| ac.find_overlapping_iter(buf))
+            .filter_map(move |m| {
+                if m.start() < pos {
+                    return None;
+                }
+                let tail = &buf[m.start()..];
+                let pattern = *self.by_prefix[m.pattern().as_usize()]
+                    .iter()
+                    .find(|&&p| tail.starts_with(&self.patterns[p]))?;
+                pos = m.start() + self.patterns[pattern].len();
+                Some(Match {
+                    pattern,
+                    start: m.start(),
+                    end: pos,
+                })
+            })
     }
 
     pub fn stream(&self) -> Stream<'_> {
@@ -117,6 +165,12 @@ impl Masker {
     }
 }
 
+struct Match {
+    pattern: usize,
+    start: usize,
+    end: usize,
+}
+
 pub struct Stream<'a> {
     masker: &'a Masker,
     held: Vec<u8>,
@@ -137,20 +191,16 @@ impl Stream<'_> {
     /// input.
     fn process(&mut self, hold: usize, out: &mut Vec<u8>) {
         let buf = std::mem::take(&mut self.held);
-        let Some(ac) = &self.masker.ac else {
-            out.extend_from_slice(&buf);
-            return;
-        };
         // A match starting before the hold point is final: any longer pattern starting at the
         // same offset would either be complete in `buf` or move the hold point before it.
         let mut pos = 0;
-        for m in ac.find_iter(&buf) {
-            if m.start() >= hold {
+        for m in self.masker.find(&buf) {
+            if m.start >= hold {
                 break;
             }
-            out.extend_from_slice(&buf[pos..m.start()]);
-            out.extend_from_slice(self.masker.markers[m.pattern().as_usize()].as_bytes());
-            pos = m.end();
+            out.extend_from_slice(&buf[pos..m.start]);
+            out.extend_from_slice(self.masker.markers[m.pattern].as_bytes());
+            pos = m.end;
         }
         let cut = pos.max(hold);
         out.extend_from_slice(&buf[pos..cut]);
