@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Read, Write};
@@ -11,20 +12,13 @@ use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 pub const MIN_LEN: usize = 6;
 
 pub struct Masker {
-    ac: Option<AhoCorasick>,
+    patterns: Vec<Vec<u8>>,
+    markers: Vec<String>,
+    all: Index,
     /// Base64 patterns only. Searched on a copy of the input with `\n` and `\r` removed, so a
     /// wrapped encoding matches at any column width. Other spellings stay contiguous: a line
     /// break there is part of the text, not an encoder's wrap.
-    fold: Option<AhoCorasick>,
-    patterns: Vec<Vec<u8>>,
-    markers: Vec<String>,
-    /// Parallel to `patterns`: this pattern is base64 and matches with line breaks inside it.
-    fold_newlines: Vec<bool>,
-    /// Pattern index in `patterns` / `markers` for each pattern of `fold`.
-    fold_of: Vec<usize>,
-    by_first_byte: Vec<Vec<usize>>,
-    max_len: usize,
-    fold_max_len: usize,
+    folded: Index,
 }
 
 impl Masker {
@@ -32,9 +26,9 @@ impl Masker {
     /// `***<entry name>***`.
     pub fn new<'a>(secrets: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         let mut seen = HashMap::new();
-        let mut patterns = Vec::new();
+        let mut patterns: Vec<Vec<u8>> = Vec::new();
         let mut markers = Vec::new();
-        let mut fold_newlines = Vec::new();
+        let mut folds = Vec::new();
         for (name, value) in secrets {
             if value.len() < MIN_LEN {
                 continue;
@@ -46,59 +40,95 @@ impl Masker {
                 if let Some(&i) = seen.get(&p) {
                     // The same bytes can be the raw value and a base64 form. Folding then still
                     // matches the encoding when an encoder wraps it.
-                    if fold {
-                        fold_newlines[i] = true;
-                    }
+                    folds[i] |= fold;
                     continue;
                 }
                 seen.insert(p.clone(), patterns.len());
                 patterns.push(p);
                 markers.push(format!("***{name}***"));
-                fold_newlines.push(fold);
+                folds.push(fold);
             }
         }
+        let all = Index::new(&patterns, 0..patterns.len());
+        let folded = Index::new(&patterns, (0..patterns.len()).filter(|&i| folds[i]));
+        let mut masker = Masker {
+            patterns,
+            markers,
+            all,
+            folded,
+        };
         // The output is not masked again, so a marker that contains a pattern (a value equal to
         // its entry's name, say) would print it; `***` is shorter than any pattern.
-        for marker in &mut markers {
-            if patterns.iter().any(|p| {
-                marker
-                    .as_bytes()
-                    .windows(p.len())
-                    .any(|w| w == p.as_slice())
-            }) {
+        let mut prints_a_value = HashMap::new();
+        for marker in &masker.markers {
+            if !prints_a_value.contains_key(marker) {
+                let bytes = marker.as_bytes();
+                let found = masker.find(bytes, &masker.flat(bytes)).next().is_some();
+                prints_a_value.insert(marker.clone(), found);
+            }
+        }
+        for marker in &mut masker.markers {
+            if prints_a_value[marker] {
                 *marker = "***".into();
             }
         }
-        let mut by_first_byte = vec![Vec::new(); 256];
-        for (i, p) in patterns.iter().enumerate() {
-            by_first_byte[usize::from(p[0])].push(i);
-        }
-        let ac = (!patterns.is_empty()).then(|| automaton(&patterns));
-        let mut fold_patterns = Vec::new();
-        let mut fold_of = Vec::new();
-        for (i, fold) in fold_newlines.iter().enumerate() {
-            if *fold {
-                fold_patterns.push(&patterns[i]);
-                fold_of.push(i);
+        masker
+    }
+
+    /// The matches in `buf`, leftmost first, the longest one at each offset, none overlapping.
+    /// `flat` is `self.flat(buf)`.
+    fn find<'b>(&'b self, buf: &'b [u8], flat: &'b Flat) -> impl Iterator<Item = Match> + 'b {
+        let mut contiguous = self.all.starts(buf).peekable();
+        let mut folded = self.folded.starts(&flat.bytes).peekable();
+        let mut pos = 0;
+        // Both searches advance together: a match found by one drops only the matches of the other
+        // that overlap it, never one that starts after it.
+        std::iter::from_fn(move || {
+            loop {
+                let a = contiguous.peek().map(|c| c.start);
+                let b = folded.peek().map(|c| flat.offsets[c.start]);
+                let start = match (a, b) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (a, b) => a.or(b)?,
+                };
+                let here = contiguous.next_if(|_| a == Some(start));
+                let wrapped = folded.next_if(|_| b == Some(start));
+                if start < pos {
+                    continue;
+                }
+                let here = here.and_then(|c| {
+                    let pattern = self.all.longest(&self.patterns, &c, buf)?;
+                    Some((start + self.patterns[pattern].len(), pattern))
+                });
+                let wrapped = wrapped.and_then(|c| {
+                    let pattern = self.folded.longest(&self.patterns, &c, &flat.bytes)?;
+                    let last = c.start + self.patterns[pattern].len() - 1;
+                    Some((flat.offsets[last] + 1, pattern))
+                });
+                let Some((end, pattern)) = here
+                    .into_iter()
+                    .chain(wrapped)
+                    .min_by_key(|&(end, pattern)| (Reverse(end), pattern))
+                else {
+                    continue;
+                };
+                pos = end;
+                return Some(Match {
+                    pattern,
+                    start,
+                    end,
+                });
             }
-        }
-        let fold = (!fold_patterns.is_empty()).then(|| automaton(&fold_patterns));
-        let max_len = patterns.iter().map(Vec::len).max().unwrap_or(0);
-        let fold_max_len = fold_of
-            .iter()
-            .map(|&i| patterns[i].len())
-            .max()
-            .unwrap_or(0);
-        Masker {
-            ac,
-            fold,
-            patterns,
-            markers,
-            fold_newlines,
-            fold_of,
-            by_first_byte,
-            max_len,
-            fold_max_len,
+        })
+    }
+
+    /// What the folded patterns are searched in: nothing when `buf` has no line break, as each of
+    /// their matches is then a contiguous one too.
+    fn flat(&self, buf: &[u8]) -> Flat {
+        if self.folded.max_len > 0 && buf.iter().any(|&b| is_line_break(b)) {
+            Flat::new(buf)
+        } else {
+            Flat::default()
         }
     }
 
@@ -135,79 +165,128 @@ impl Masker {
     /// Start of the shortest tail of `buf` that may still grow into a pattern. Those bytes wait
     /// for more input. For base64, `\n` and `\r` inside that tail do not end it.
     fn hold_point(&self, buf: &[u8]) -> usize {
-        self.contiguous_hold(buf).min(self.folded_hold(buf))
+        let contiguous = self.all.hold_point(&self.patterns, buf);
+        let flat = self.flat(buf);
+        let folded = self.folded.hold_point(&self.patterns, &flat.bytes);
+        flat.offsets
+            .get(folded)
+            .map_or(contiguous, |&folded| folded.min(contiguous))
+    }
+}
+
+/// Finds some of the patterns by their first `MIN_LEN` bytes, then compares the whole ones.
+/// An automaton of the whole patterns has a state per byte of every variant of the vault, and
+/// building it was nearly all of the time of a `scrub`, which agents run on each tool result.
+struct Index {
+    prefixes: Option<AhoCorasick>,
+    /// The patterns that start with each prefix, longest first.
+    by_prefix: Vec<Vec<usize>>,
+    by_first_byte: Vec<Vec<usize>>,
+    max_len: usize,
+}
+
+/// An offset where the first `MIN_LEN` bytes of some patterns are.
+struct Start {
+    start: usize,
+    prefix: usize,
+}
+
+impl Index {
+    fn new(patterns: &[Vec<u8>], ids: impl Iterator<Item = usize>) -> Self {
+        let mut prefix_ids = HashMap::new();
+        let mut prefixes = Vec::new();
+        let mut by_prefix: Vec<Vec<usize>> = Vec::new();
+        let mut by_first_byte = vec![Vec::new(); 256];
+        let mut max_len = 0;
+        for i in ids {
+            let p = &patterns[i];
+            let prefix = &p[..MIN_LEN];
+            let id = *prefix_ids.entry(prefix).or_insert_with(|| {
+                prefixes.push(prefix);
+                by_prefix.push(Vec::new());
+                by_prefix.len() - 1
+            });
+            by_prefix[id].push(i);
+            by_first_byte[usize::from(p[0])].push(i);
+            max_len = max_len.max(p.len());
+        }
+        for ids in &mut by_prefix {
+            ids.sort_by_key(|&i| Reverse(patterns[i].len()));
+        }
+        let prefixes = (!prefixes.is_empty()).then(|| {
+            // Standard: the only kind that reports overlapping matches, which `starts` needs.
+            AhoCorasick::builder()
+                .match_kind(MatchKind::Standard)
+                .kind(Some(AhoCorasickKind::ContiguousNFA))
+                .build(&prefixes)
+                .expect("prefixes are small enough for aho-corasick")
+        });
+        Index {
+            prefixes,
+            by_prefix,
+            by_first_byte,
+            max_len,
+        }
     }
 
-    fn contiguous_hold(&self, buf: &[u8]) -> usize {
-        self.prefix_hold(buf, PatternSet::All)
+    /// In order: prefixes all have the same length, so their matches come by their start.
+    fn starts<'b>(&'b self, buf: &'b [u8]) -> impl Iterator<Item = Start> + 'b {
+        self.prefixes
+            .iter()
+            .flat_map(move |ac| ac.find_overlapping_iter(buf))
+            .map(|m| Start {
+                start: m.start(),
+                prefix: m.pattern().as_usize(),
+            })
     }
 
-    fn folded_hold(&self, buf: &[u8]) -> usize {
-        if self.fold_max_len == 0 {
-            return buf.len();
-        }
-        let (flat, map) = without_line_breaks(buf);
-        let hold = self.prefix_hold(&flat, PatternSet::Folded);
-        if hold >= flat.len() {
-            buf.len()
-        } else {
-            map[hold]
-        }
+    fn longest(&self, patterns: &[Vec<u8>], at: &Start, buf: &[u8]) -> Option<usize> {
+        let tail = &buf[at.start..];
+        let ids = &self.by_prefix[at.prefix];
+        ids.iter()
+            .copied()
+            .find(|&p| tail.starts_with(&patterns[p]))
     }
 
-    fn prefix_hold(&self, buf: &[u8], set: PatternSet) -> usize {
-        let max = match set {
-            PatternSet::All => self.max_len,
-            PatternSet::Folded => self.fold_max_len,
-        };
-        if max == 0 {
-            return buf.len();
-        }
-        let from = buf.len().saturating_sub(max.saturating_sub(1));
+    /// Start of the shortest tail of `buf` that is a proper prefix of some pattern: those bytes
+    /// may be the start of a value cut by the read boundary, so they wait for more input.
+    fn hold_point(&self, patterns: &[Vec<u8>], buf: &[u8]) -> usize {
+        let from = buf.len().saturating_sub(self.max_len.saturating_sub(1));
         (from..buf.len())
             .find(|&i| {
                 let tail = &buf[i..];
                 self.by_first_byte[usize::from(tail[0])].iter().any(|&p| {
-                    let included = match set {
-                        PatternSet::All => true,
-                        PatternSet::Folded => self.fold_newlines[p],
-                    };
-                    included
-                        && self.patterns[p].len() > tail.len()
-                        && self.patterns[p].starts_with(tail)
+                    let p = &patterns[p];
+                    p.len() > tail.len() && p.starts_with(tail)
                 })
             })
             .unwrap_or(buf.len())
     }
 }
 
-#[derive(Clone, Copy)]
-enum PatternSet {
-    All,
-    Folded,
+fn is_line_break(b: u8) -> bool {
+    matches!(b, b'\n' | b'\r')
 }
 
-fn automaton(patterns: &[impl AsRef<[u8]>]) -> AhoCorasick {
-    // Not the DFA that the default picks for few patterns: its build follows failure
-    // links per byte class and is quadratic on long periodic values.
-    AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostLongest)
-        .kind(Some(AhoCorasickKind::ContiguousNFA))
-        .build(patterns)
-        .expect("patterns are small enough for aho-corasick")
+/// A buffer without its `\n` and `\r`, and where each kept byte sat.
+#[derive(Default)]
+struct Flat {
+    bytes: Vec<u8>,
+    offsets: Vec<usize>,
 }
 
-/// Drops `\n` and `\r`, and records where each kept byte sat in `buf`.
-fn without_line_breaks(buf: &[u8]) -> (Vec<u8>, Vec<usize>) {
-    let mut flat = Vec::with_capacity(buf.len());
-    let mut map = Vec::with_capacity(buf.len());
-    for (i, &b) in buf.iter().enumerate() {
-        if b != b'\n' && b != b'\r' {
-            flat.push(b);
-            map.push(i);
-        }
+impl Flat {
+    fn new(buf: &[u8]) -> Self {
+        let kept = buf.iter().enumerate().filter(|&(_, &b)| !is_line_break(b));
+        let (offsets, bytes) = kept.map(|(i, &b)| (i, b)).unzip();
+        Flat { bytes, offsets }
     }
-    (flat, map)
+}
+
+struct Match {
+    pattern: usize,
+    start: usize,
+    end: usize,
 }
 
 pub struct Stream<'a> {
@@ -230,65 +309,21 @@ impl Stream<'_> {
     /// input.
     fn process(&mut self, hold: usize, out: &mut Vec<u8>) {
         let buf = std::mem::take(&mut self.held);
-        let Some(ac) = &self.masker.ac else {
-            out.extend_from_slice(&buf);
-            return;
-        };
         // A match starting before the hold point is final: any longer pattern starting at the
         // same offset would either be complete in `buf` or move the hold point before it.
-        let mut hits = Vec::new();
-        for m in ac.find_iter(&buf) {
-            if m.start() >= hold {
+        let mut pos = 0;
+        for m in self.masker.find(&buf, &self.masker.flat(&buf)) {
+            if m.start >= hold {
                 break;
             }
-            hits.push(Hit {
-                start: m.start(),
-                end: m.end(),
-                marker: m.pattern().as_usize(),
-            });
-        }
-        if let Some(fold) = &self.masker.fold {
-            let (flat, map) = without_line_breaks(&buf);
-            for m in fold.find_iter(&flat) {
-                let start = map[m.start()];
-                let end = map[m.end() - 1] + 1;
-                if start >= hold {
-                    continue;
-                }
-                hits.push(Hit {
-                    start,
-                    end,
-                    marker: self.masker.fold_of[m.pattern().as_usize()],
-                });
-            }
-        }
-        // Earliest start, then the longest span, then the earliest pattern. That is the same
-        // choice as `MatchKind::LeftmostLongest` once line breaks have been mapped back.
-        hits.sort_by(|a, b| {
-            a.start
-                .cmp(&b.start)
-                .then(b.end.cmp(&a.end))
-                .then(a.marker.cmp(&b.marker))
-        });
-        let mut pos = 0;
-        for hit in hits {
-            if hit.start < pos || hit.start >= hold {
-                continue;
-            }
-            out.extend_from_slice(&buf[pos..hit.start]);
-            out.extend_from_slice(self.masker.markers[hit.marker].as_bytes());
-            pos = hit.end;
+            out.extend_from_slice(&buf[pos..m.start]);
+            out.extend_from_slice(self.masker.markers[m.pattern].as_bytes());
+            pos = m.end;
         }
         let cut = pos.max(hold);
         out.extend_from_slice(&buf[pos..cut]);
         self.held = buf[cut..].to_vec();
     }
-}
-
-struct Hit {
-    start: usize,
-    end: usize,
-    marker: usize,
 }
 
 /// `(bytes, fold line breaks)`. Line breaks fold only for base64: a wrapped encoding may break
@@ -624,6 +659,21 @@ mod tests {
             "split on 8192 was not masked ({} bytes out)",
             out.len()
         );
+    }
+
+    #[test]
+    fn a_wrapped_match_does_not_uncover_the_value_after_it() {
+        let value = wrapped_value();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&value);
+        // Starts inside the encoding and overlaps the value that follows it.
+        let bridge = format!("{}-mid", &encoded[encoded.len() - 4..]);
+        let m = Masker::new([
+            ("tok", value.as_str()),
+            ("bridge", bridge.as_str()),
+            ("next", "mid-secret"),
+        ]);
+        let text = format!("{}-mid-secret", wrap_columns(&encoded, 64, "\n"));
+        assert_eq!(mask(&m, &[text.as_bytes()]), "***tok***-***next***");
     }
 
     #[test]
